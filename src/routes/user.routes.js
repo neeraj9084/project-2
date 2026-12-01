@@ -16,7 +16,7 @@ import {
     getPublicProfile,
 } from "../controllers/user.controller.js";
 
-import { upload } from "../middlewares/multer.middleware.js";
+import { profileImageUpload } from "../middlewares/profileImage.middleware.js";
 
 const router = Router();
 
@@ -71,7 +71,7 @@ router.route("/update-account").patch(
 
 router.route("/update-avatar").patch(
     verifyJWT,
-    upload.single("avatar"),
+    profileImageUpload("avatar"),
     updateAvatar
 );
 
@@ -82,7 +82,7 @@ router.route("/update-avatar").patch(
 
 router.route("/update-cover-image").patch(
     verifyJWT,
-    upload.single("coverImage"),
+    profileImageUpload("coverImage"),
     updateCoverImage
 );
 

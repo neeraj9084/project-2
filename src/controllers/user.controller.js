@@ -127,7 +127,7 @@ const verifyRegistrationOtp = asyncHandler(async (req, res) => {
 
     const { email, otp } = req.body;
 
-    if (!email || !otp) {
+    if (typeof email !== "string" || !email.trim() || !otp) {
         throw new ApiError(
             400,
             "Email and OTP are required"
@@ -172,10 +172,13 @@ const verifyRegistrationOtp = asyncHandler(async (req, res) => {
     // OTP check
     if (pendingUser.verificationOtp !== normalizedOtp) {
 
-        pendingUser.verificationOtpAttempts += 1;
+        const failed = await PendingUser.findOneAndUpdate({ _id: pendingUser._id, isEmailVerified: false,
+            verificationOtp: pendingUser.verificationOtp, verificationOtpExpiry: { $gt: new Date() } },
+        { $inc: { verificationOtpAttempts: 1 } }, { returnDocument: "after" });
+        if (!failed) throw new ApiError(400, "Registration session changed or expired");
 
         // 5 wrong attempts
-        if (pendingUser.verificationOtpAttempts >= 5) {
+        if (failed.verificationOtpAttempts >= 5) {
 
             await retireRegistration(pendingUser._id, { expectedOtp: pendingUser.verificationOtp });
 
@@ -185,8 +188,6 @@ const verifyRegistrationOtp = asyncHandler(async (req, res) => {
             );
         }
 
-        await pendingUser.save();
-
         throw new ApiError(
             400,
             "Invalid verification OTP"
@@ -194,19 +195,12 @@ const verifyRegistrationOtp = asyncHandler(async (req, res) => {
     }
 
     // OTP correct
-    pendingUser.isEmailVerified = true;
-
-    // Clear OTP
-    pendingUser.verificationOtp = null;
-
-    // Keep registration alive for password completion
-    pendingUser.verificationOtpExpiry = new Date(
-        Date.now() + 10 * 60 * 1000
-    );
-
-    pendingUser.verificationOtpAttempts = 0;
-
-    await pendingUser.save();
+    const verified = await PendingUser.findOneAndUpdate({ _id: pendingUser._id, isEmailVerified: false,
+        verificationOtp: normalizedOtp, verificationOtpExpiry: { $gt: new Date() },
+        $or: [{ verificationOtpAttempts: { $lt: 5 } }, { verificationOtpAttempts: { $exists: false } }] },
+    { $set: { isEmailVerified: true, verificationOtp: null, verificationOtpExpiry: new Date(Date.now() + 10 * 60 * 1000), verificationOtpAttempts: 0 } },
+    { returnDocument: "after" });
+    if (!verified) throw new ApiError(400, "Registration session changed or expired");
 
     // Registration completion token
     const registrationToken = jwt.sign(
@@ -310,6 +304,10 @@ const completeRegistration = asyncHandler(async (req, res) => {
             403,
             "Please verify your email first"
         );
+    }
+
+    if (!pendingUser.verificationOtpExpiry || pendingUser.verificationOtpExpiry <= new Date()) {
+        throw new ApiError(400, "Registration session expired. Please start again.");
     }
 
     // Final duplicate check
@@ -551,7 +549,7 @@ const replaceProfileMedia = async (userId, field, uploaded) => {
         const session = await mongoose.startSession();
         try {
             await session.withTransaction(async () => {
-                const user = await User.findById(userId).select("+mediaRegistry +avatarPublicId +coverImagePublicId +avatarDeliveryType +coverImageDeliveryType").session(session);
+                const user = await User.findOne({ _id: userId, isActive: true, deletionRequestedAt: null, anonymizedAt: null }).select("+mediaRegistry +avatarPublicId +coverImagePublicId +avatarDeliveryType +coverImageDeliveryType").session(session);
                 if (!user) throw new ApiError(404, "User not found");
                 const previous = user.mediaRegistry?.[field];
                 await registerVideoMedia({ metadata, kind: field, videoId: userId, owner: userId, session });

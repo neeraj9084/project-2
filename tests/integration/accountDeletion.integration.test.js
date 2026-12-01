@@ -21,6 +21,84 @@ const seedUser = async (overrides = {}) => {
     return userId;
 };
 
+dbtest("registration OTP is consumed once and expired completions are rejected", async () => {
+    process.env.ACCESS_TOKEN_SECRET = "isolated-integration-only-secret";
+    const { default: jwt } = await import("jsonwebtoken");
+    const { default: app } = await import("../../src/app.js");
+    const pendingId = id(), email = `${pendingId}@invalid.invalid`, db = mongoose.connection.db;
+    await db.collection("pendingusers").insertOne({ _id: pendingId, fullName: "Test User", username: `otp_${pendingId}`,
+        email, verificationOtp: "123456", verificationOtpAttempts: 0, isEmailVerified: false,
+        verificationOtpExpiry: new Date(Date.now() + 600000) });
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+    try {
+        const base = `http://127.0.0.1:${server.address().port}/api/v1/users/register`;
+        const invalid = await fetch(`${base}/verify-otp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email, otp: "654321" }) });
+        assert.equal(invalid.status, 400);
+        assert.equal((await db.collection("pendingusers").findOne({ _id: pendingId })).verificationOtpAttempts, 1);
+        const verify = () => fetch(`${base}/verify-otp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email, otp: "123456" }) });
+        const responses = await Promise.all([verify(), verify()]);
+        assert.deepEqual(responses.map((r) => r.status).sort(), [200, 400]);
+        await db.collection("pendingusers").updateOne({ _id: pendingId }, { $set: { verificationOtpExpiry: new Date(Date.now() - 1000) } });
+        const token = jwt.sign({ _id: String(pendingId), purpose: "registration-completion" }, process.env.ACCESS_TOKEN_SECRET);
+        const response = await fetch(`${base}/complete`, { method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ registrationToken: token, password: "test-password", confirmPassword: "test-password" }) });
+        assert.equal(response.status, 400);
+        assert.equal(await db.collection("users").countDocuments({ email }), 0);
+        assert.equal(await db.collection("pendingusers").countDocuments({ _id: pendingId }), 1);
+    } finally { await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
+});
+
+dbtest("profile image validation, failed uploads, rollback and concurrent replacement preserve tracking", async () => {
+    process.env.ACCESS_TOKEN_SECRET = "isolated-integration-only-secret";
+    const { default: jwt } = await import("jsonwebtoken");
+    const { default: app } = await import("../../src/app.js");
+    const { v2: cloudinary } = await import("cloudinary");
+    const { User } = await import("../../src/models/user.model.js");
+    const oldUpload = cloudinary.uploader.upload, oldName = cloudinary.config().cloud_name, oldSave = User.prototype.save;
+    cloudinary.config({ cloud_name: "isolated-test.invalid" });
+    let failUpload = false, failSave = false, calls = 0;
+    cloudinary.uploader.upload = async (_file, options) => { calls++; if (failUpload) throw new Error("synthetic upload failure");
+        return { public_id: options.public_id, resource_type: "image", type: "upload", secure_url: `https://synthetic.invalid/${options.public_id}` }; };
+    User.prototype.save = async function (...args) { if (failSave) throw new Error("synthetic database failure"); return oldSave.apply(this, args); };
+    const user = await seedUser({ isActive: true, deletionRequestedAt: null, anonymizedAt: null });
+    const token = jwt.sign({ _id: String(user) }, process.env.ACCESS_TOKEN_SECRET);
+    const png = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=2x2", "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+    try {
+        const base = `http://127.0.0.1:${server.address().port}/api/v1/users`, headers = { authorization: `Bearer ${token}` };
+        const send = (slot, bytes = png, mime = "image/png", name = "image.png") => {
+            const body = new FormData(); body.set(slot, new Blob([bytes], { type: mime }), name);
+            return fetch(`${base}/${slot === "avatar" ? "update-avatar" : "update-cover-image"}`, { method: "PATCH", headers, body });
+        };
+        assert.equal((await send("avatar", Buffer.from("not an image"))).status, 400);
+        assert.equal((await send("avatar", png, "image/jpeg")).status, 400);
+        assert.equal((await send("avatar", png, "image/png", "image.jpg")).status, 400);
+        assert.equal((await send("avatar", Buffer.alloc(5 * 1024 * 1024 + 1))).status, 413);
+        assert.equal(calls, 0);
+        failUpload = true; assert.equal((await send("avatar")).status, 400); failUpload = false;
+        failSave = true; assert.equal((await send("avatar")).status, 500); failSave = false;
+        const responses = await Promise.all([send("avatar"), send("coverImage")]);
+        assert.deepEqual(responses.map((response) => response.status), [200, 200]);
+        const db = mongoose.connection.db, current = await db.collection("users").findOne({ _id: user });
+        assert.equal(current.mediaRegistry.avatar.identityVerified, true);
+        assert.equal(current.mediaRegistry.coverImage.identityVerified, true);
+        assert.equal(await db.collection("cloudinaryassetreferences").countDocuments({ sourceId: user }), 2);
+        assert.equal(await db.collection("mediauploadintents").countDocuments({ user, status: "referenced" }), 2);
+        assert.equal(await db.collection("mediauploadintents").countDocuments({ user, status: "uncertain" }), 1);
+        assert.equal(await db.collection("mediauploadintents").countDocuments({ user, status: "uploaded" }), 1);
+        const competing = await Promise.all([send("avatar"), send("avatar")]);
+        assert.deepEqual(competing.map((response) => response.status), [200, 200]);
+        assert.equal(await db.collection("cloudinaryassetreferences").countDocuments({ sourceId: user, sourceType: "avatar" }), 1);
+        assert.equal(await db.collection("mediauploadintents").countDocuments({ user, sourceType: "avatar", status: "referenced" }), 3);
+        assert.equal(fs.readdirSync("public/temp").filter((name) => name.startsWith("profile-")).length, 0);
+    } finally {
+        cloudinary.uploader.upload = oldUpload; cloudinary.config({ cloud_name: oldName }); User.prototype.save = oldSave;
+        await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+});
+
 dbtest("video publish compresses locally and tracks uploads and failure rollback", async () => {
     process.env.ACCESS_TOKEN_SECRET = "isolated-integration-only-secret";
     const { default: jwt } = await import("jsonwebtoken"); const { default: app } = await import("../../src/app.js");
@@ -162,7 +240,8 @@ dbtest("profile avatar and cover endpoints register mocked uploads and reject an
     await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
     try {
         const base = `http://127.0.0.1:${server.address().port}/api/v1/users`;
-        const makeForm = (field) => { const form = new FormData(); form.set(field, new Blob(["test image"], { type: "image/png" }), "test.png"); return form; };
+        const validPng = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=2x2", "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
+        const makeForm = (field) => { const form = new FormData(); form.set(field, new Blob([validPng], { type: "image/png" }), "test.png"); return form; };
         assert.equal((await fetch(`${base}/update-avatar`, { method: "PATCH", body: makeForm("avatar") })).status, 401);
         for (const [path, field] of [["update-avatar", "avatar"], ["update-cover-image", "coverImage"], ["update-avatar", "avatar"]]) {
             const result = await fetch(`${base}/${path}`, { method: "PATCH", headers: { authorization: `Bearer ${token}` }, body: makeForm(field) });
@@ -180,6 +259,11 @@ dbtest("profile avatar and cover endpoints register mocked uploads and reject an
         assert.equal(groupResponse.status, 201);
         const groupId = (await groupResponse.json()).data._id;
         assert.equal(await db.collection("cloudinaryassetreferences").countDocuments({ sourceId: new mongoose.Types.ObjectId(groupId), asset: user.mediaRegistry.avatar.asset }), 1);
+        const replacement = await fetch(`${base}/update-avatar`, { method: "PATCH", headers, body: makeForm("avatar") });
+        assert.equal(replacement.status, 200);
+        assert.equal(await db.collection("cloudinaryassetreferences").countDocuments({ sourceId: new mongoose.Types.ObjectId(groupId), asset: user.mediaRegistry.avatar.asset }), 1);
+        assert.equal(await db.collection("cloudinaryassetreferences").countDocuments({ sourceId: userId, asset: user.mediaRegistry.avatar.asset }), 0);
+        assert.equal((await db.collection("cloudinaryassets").findOne({ _id: user.mediaRegistry.avatar.asset })).lifecycleStatus, "active");
         const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aO7sAAAAASUVORK5CYII=", "base64");
         const messageForm = new FormData(); messageForm.set("media", new Blob([png], { type: "image/png" }), "test.png"); messageForm.set("type", "image");
         const sentResponse = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/messages/${groupId}`, { method: "POST", headers, body: messageForm });
