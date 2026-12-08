@@ -1,11 +1,11 @@
 import { Playlist } from "../models/playList.model.js";
-import { Video } from "../models/video.model.js";
 import mongoose from "mongoose";
 
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { isBlockedBetweenUsers } from "../utils/isBlockedBetweenUsers.js";
+import { requireAccessibleVideo, blockedVideoOwners } from "../services/videoAccess.service.js";
 
 
 //======================= createPlaylist =======================//
@@ -179,6 +179,7 @@ const getUserPlaylists = asyncHandler(async (req, res) => {
         );
     }
 
+    const excludedOwners = await blockedVideoOwners(userId);
     const [totalPlaylists, playlists] = await Promise.all([
 
         Playlist.countDocuments({
@@ -194,7 +195,9 @@ const getUserPlaylists = asyncHandler(async (req, res) => {
             .populate({
                 path: "videos",
                 match: {
-                    isPublished: true
+                    isPublished: true,
+                    isDeleted: { $ne: true },
+                    owner: { $nin: excludedOwners }
                 },
                 select:
                     "title thumbnail duration views isPublished owner createdAt"
@@ -265,11 +268,14 @@ const getPlaylistById = asyncHandler(async (req, res) => {
         );
     }
 
+    const excludedOwners = await blockedVideoOwners(req.user._id);
     const playlist = await Playlist.findById(playlistId)
         .populate({
             path: "videos",
             match: {
-                isPublished: true
+                isPublished: true,
+                isDeleted: { $ne: true },
+                owner: { $nin: excludedOwners }
             },
             select:
                 "title thumbnail duration views isPublished owner createdAt"
@@ -599,10 +605,7 @@ const addVideoToPlaylist = asyncHandler(async (req, res) => {
     }
 
     // Verify published video exists
-    const videoExists = await Video.exists({
-        _id: videoId,
-        isPublished: true
-    });
+    const videoExists = await requireAccessibleVideo(videoId, userId);
 
     if (!videoExists) {
         throw new ApiError(

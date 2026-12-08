@@ -87,4 +87,4 @@ const profileImageUpload = (field) => {
         });
     };
 };
-export { profileImageUpload, MAX_BYTES, MAX_DIMENSION, MAX_PIXELS };
+export { profileImageUpload, isAnimated, MAX_BYTES, MAX_DIMENSION, MAX_PIXELS };

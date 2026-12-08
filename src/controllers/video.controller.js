@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import crypto from "node:crypto";
 import mongoose from "mongoose";
 
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -13,7 +14,7 @@ import { createThumbnailNotifications } from "../services/notificationThumbnailR
 import { compressVideo } from "../utils/ffmpeg.js";
 import { BlockedUser } from "../models/blockedUser.model.js";
 import { Subscribe } from "../models/subscribe.model.js";
-import { Notification } from "../models/notification.model.js";
+import { requireAccessibleVideo } from "../services/videoAccess.service.js";
 
 const escapeRegex = (value) =>
     value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -116,18 +117,14 @@ const publishAVideo = asyncHandler(async (req, res) => {
         videoFilePath = videoFile.path;
         thumbnailPath = thumbnail.path;
 
-        compressedVideoPath = path.join(
-            "public/temp",
-            `compressed-${Date.now()}-${Math.random()
-                .toString(36)
-                .slice(2)}.mp4`
-        );
+        compressedVideoPath = path.join(req.videoTempDir, `compressed-${crypto.randomUUID()}.mp4`);
 
         //================ COMPRESS VIDEO =================//
 
         const compressed = await compressVideo(
             videoFilePath,
-            compressedVideoPath
+            compressedVideoPath,
+            { signal: req.videoUploadSignal, inputFormat: req.videoInputFormat }
         );
         if (!compressed) throw new ApiError(500, "Video compression failed");
 
@@ -498,7 +495,8 @@ const getAllVideos = asyncHandler(async (req, res) => {
 
     // 6. Match all published videos
     const matchStage = {
-        isPublished: true
+        isPublished: true,
+        isDeleted: { $ne: true }
     };
 
     // Exclude videos belonging to blocked users
@@ -661,7 +659,8 @@ const getVideoById = asyncHandler(async (req, res) => {
     // Fetch any published video, regardless of its owner
     const video = await Video.findOne({
         _id: videoId,
-        isPublished: true
+        isPublished: true,
+        isDeleted: { $ne: true }
     })
         .populate(
             "owner",
@@ -1022,11 +1021,13 @@ const incrementVideoViews = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid video ID");
     }
 
-    // Atomically increment views for a published video.
+    await requireAccessibleVideo(videoId, req.user?._id);
+    // Atomically increment views for a published, non-deleted video.
     const updatedVideo = await Video.findOneAndUpdate(
         {
             _id: videoId,
             isPublished: true,
+            isDeleted: { $ne: true },
         },
         {
             $inc: { views: 1 },

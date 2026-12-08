@@ -12,7 +12,11 @@ import {
 } from "../controllers/video.controller.js";
 
 import { verifyJWT } from "../middlewares/auth.middleware.js";
-import { upload } from "../middlewares/multer.middleware.js";
+import { videoUpload } from "../middlewares/videoUpload.middleware.js";
+import { rateLimit } from "express-rate-limit";
+
+const viewLimiter = rateLimit({ windowMs: 60_000, max: 30, standardHeaders: true, legacyHeaders: false,
+    keyGenerator: (req) => String(req.user._id) });
 
 const router = Router();
 
@@ -22,7 +26,7 @@ router
     .route("/publish")
     .post(
         verifyJWT,
-        upload.fields([
+        videoUpload([
             {
                 name: "videoFile",
                 maxCount: 1
@@ -57,6 +61,8 @@ router
 router
     .route("/:videoId/views")
     .patch(
+        verifyJWT,
+        viewLimiter,
         incrementVideoViews
     );
 
@@ -78,7 +84,7 @@ router
     )
     .patch(
         verifyJWT,
-        upload.fields([
+        videoUpload([
             {
                 name: "thumbnail",
                 maxCount: 1

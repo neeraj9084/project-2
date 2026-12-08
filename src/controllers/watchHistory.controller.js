@@ -1,14 +1,11 @@
-import mongoose from "mongoose";
-
 import { WatchHistory } from "../models/watchHistory.model.js";
-import { User } from "../models/user.model.js";
-import { Video } from "../models/video.model.js";
 import { BlockedUser } from "../models/blockedUser.model.js";
+import mongoose from "mongoose";
 
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
-import { isBlockedBetweenUsers } from "../utils/isBlockedBetweenUsers.js";
+import { fenceAccessibleVideo } from "../services/videoAccess.service.js";
 
 //==================== addToWatchHistory ====================//
 
@@ -16,49 +13,17 @@ const addToWatchHistory = asyncHandler(async (req, res) => {
 
     const { videoId } = req.params;
 
-    if (!videoId) {
-        throw new ApiError(400, "Video ID is required");
-    }
-
-    const video = await Video.findOne({
-        _id: videoId,
-        isPublished: true
-    });
-
-    if (!video) {
-        throw new ApiError(404, "Video not found");
-    }
-
+    if (!mongoose.isValidObjectId(videoId)) throw new ApiError(400, "Invalid video ID");
     const userId = req.user._id;
-
-    const blocked = await isBlockedBetweenUsers(
-        userId,
-        video.owner
-    );
-
-    if (blocked) {
-        throw new ApiError(
-            403,
-            "Video is not available"
-        );
-    }
-
-    const watchHistory = await WatchHistory.findOne({
-        user: userId,
-        video: videoId
-    });
-
+    const session = await mongoose.startSession();
     let history;
-
-    if (!watchHistory) {
-        history = await WatchHistory.create({
-            user: userId,
-            video: videoId
+    try {
+        await session.withTransaction(async () => {
+            await fenceAccessibleVideo(videoId, userId, { session });
+            history = await WatchHistory.findOneAndUpdate({ user: userId, video: videoId },
+                { $set: { watchedAt: new Date() } }, { upsert: true, returnDocument: "after", session, runValidators: true });
         });
-    } else {
-        watchHistory.watchedAt = new Date();
-        history = await watchHistory.save();
-    }
+    } finally { await session.endSession(); }
 
     return res
         .status(200)
@@ -103,6 +68,7 @@ const getWatchHistory = asyncHandler(async (req, res) => {
             path: "video",
             match: {
                 isDeleted: { $ne: true },
+                isPublished: true,
                 owner: {
                     $nin: blockedUserIds
                 }

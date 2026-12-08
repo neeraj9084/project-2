@@ -19,10 +19,10 @@ test("moderation notifications target active administrators and commit with case
         Object.assign(users.find((u) => u._id.equals(inactive)), { role: "admin", isActive: false });
         Object.assign(users.find((u) => u._id.equals(pending)), { role: "admin", deletionRequestedAt: new Date() });
         await db.collection("users").insertMany(users); await UserReport.createIndexes(); await Report.createIndexes();
-        await db.collection("videos").insertOne({ _id: video, owner, title: "Test video", description: "Test", duration: 1, videoFile: "legacy", videoPublicId: "legacy", thumbnail: "legacy", thumbnailPublicId: "legacy", isDeleted: false });
+        await db.collection("videos").insertOne({ _id: video, owner, title: "Test video", description: "Test", duration: 1, videoFile: "legacy", videoPublicId: "legacy", thumbnail: "legacy", thumbnailPublicId: "legacy", isPublished: true, isDeleted: false });
         const server = app.listen(0, "127.0.0.1"); await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
         try {
-            const base = `http://127.0.0.1:${server.address().port}/api/v1`; const token = (user) => jwt.sign({ _id: String(user) }, process.env.ACCESS_TOKEN_SECRET);
+            const base = `http://127.0.0.1:${server.address().port}/api/v1`; const token = (user) => jwt.sign({ _id: String(user), purpose: "access" }, process.env.ACCESS_TOKEN_SECRET, { jwtid: `test-${user}`, expiresIn: "5m" });
             const req = (user, route, method, body) => fetch(`${base}${route}`, { method, headers: { authorization: `Bearer ${token(user)}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
             const userReport = await req(reporter, `/user-reports/user/${target}`, "POST", { reason: "other" }); assert.equal(userReport.status, 201);
             const userReportId = new mongoose.Types.ObjectId((await userReport.json()).data.reportId);
@@ -66,6 +66,13 @@ test("moderation notifications target active administrators and commit with case
                 assert.equal((await req(admin, `/admin/video-reports/${videoReportId}/status`, "PATCH", { status: "resolved" })).status, 500);
             } finally { Notification.create = originalCreate; }
             assert.equal((await db.collection("reports").findOne({ _id: videoReportId })).status, "reviewed");
+            await db.collection("videos").updateOne({ _id: video }, { $set: { isPublished: false } });
+            assert.equal((await req(target2, `/reports/video/${video}`, "POST", { reason: "other" })).status, 404);
+            assert.equal((await req(target2, `/copyright-claims/${video}`, "POST", { reason: "test", description: "test" })).status, 404);
+            const reports = await (await req(reporter, "/reports/my", "GET")).json();
+            const claimsList = await (await req(reporter, "/copyright-claims/my", "GET")).json();
+            assert.equal(reports.data.find((item) => String(item._id) === String(videoReportId)).video, null);
+            assert.equal(claimsList.data.find((item) => String(item._id) === String(claim._id)).video, null);
         } finally { await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
     } finally { await closeTestDatabase(owned); }
 });

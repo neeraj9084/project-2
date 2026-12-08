@@ -52,6 +52,8 @@ const videoSchema = new Schema(
             default: false
         },
 
+        accessFence: { type: Number, default: 0, select: false },
+
         mediaRegistry: { type: mediaRegistrySchema, default: undefined, select: false },
 
         deletedAt: {

@@ -8,6 +8,7 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { isBlockedBetweenUsers } from "../utils/isBlockedBetweenUsers.js";
+import { requireAccessibleVideo } from "../services/videoAccess.service.js";
 
 //====================== addComment ===============================//
 
@@ -32,7 +33,8 @@ const addComment = asyncHandler(async (req, res) => {
 
     const video = await Video.findOne({
         _id: videoId,
-        isPublished: true
+        isPublished: true,
+        isDeleted: { $ne: true }
     });
 
     if (!video) {
@@ -100,7 +102,7 @@ const addComment = asyncHandler(async (req, res) => {
 
     // Notify the parent comment owner for a reply.
     // Otherwise, notify the video owner.
-    const recipientId = parent ? parent.owner : video.owner;
+    const recipientId = parent && !parent.isDeleted ? parent.owner : video.owner;
 
     if (recipientId.toString() !== req.user._id.toString()) {
         await Notification.create({
@@ -155,9 +157,9 @@ const likeComment = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Comment not found");
     }
 
-    if (!await Video.exists({ _id: comment.video, isDeleted: { $ne: true } })) {
-        throw new ApiError(404, "Comment not found");
-    }
+    if (comment.isDeleted) throw new ApiError(404, "Comment not found");
+
+    await requireAccessibleVideo(comment.video, req.user._id);
 
     const blocked = await isBlockedBetweenUsers(
         req.user._id,
@@ -186,8 +188,8 @@ const likeComment = asyncHandler(async (req, res) => {
     }
 
 
-    const updatedComment = await Comment.findByIdAndUpdate(
-        commentId,
+    const updatedComment = await Comment.findOneAndUpdate(
+        { _id: commentId, isDeleted: { $ne: true } },
         {
             $addToSet: {
                 likes: req.user._id
@@ -200,8 +202,8 @@ const likeComment = asyncHandler(async (req, res) => {
 
     if (!updatedComment) {
         throw new ApiError(
-            500,
-            "Failed to like comment"
+            404,
+            "Comment not found"
         );
     }
 
@@ -266,9 +268,9 @@ const unlikeComment = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Comment not found");
     }
 
-    if (!await Video.exists({ _id: comment.video, isDeleted: { $ne: true } })) {
-        throw new ApiError(404, "Comment not found");
-    }
+    if (comment.isDeleted) throw new ApiError(404, "Comment not found");
+
+    await requireAccessibleVideo(comment.video, req.user._id);
 
     const blocked = await isBlockedBetweenUsers(
         req.user._id,
@@ -282,8 +284,8 @@ const unlikeComment = asyncHandler(async (req, res) => {
         );
     }
 
-    const updatedComment = await Comment.findByIdAndUpdate(
-        commentId,
+    const updatedComment = await Comment.findOneAndUpdate(
+        { _id: commentId, isDeleted: { $ne: true } },
         {
             $pull: {
                 likes: req.user._id
@@ -294,6 +296,7 @@ const unlikeComment = asyncHandler(async (req, res) => {
         }
     );
 
+    if (!updatedComment) throw new ApiError(404, "Comment not found");
     return res.status(200).json(
         new ApiResponse(
             200,
@@ -320,15 +323,15 @@ const getCommentLikeCount = asyncHandler(async (req, res) => {
 
     const comment = await Comment
         .findById(commentId)
-        .select("likes video owner");
+        .select("likes video owner isDeleted");
 
     if (!comment) {
         throw new ApiError(404, "Comment not found");
     }
 
-    if (!await Video.exists({ _id: comment.video, isDeleted: { $ne: true } })) {
-        throw new ApiError(404, "Comment not found");
-    }
+    if (comment.isDeleted) throw new ApiError(404, "Comment not found");
+
+    await requireAccessibleVideo(comment.video, req.user._id);
 
     const blocked = await isBlockedBetweenUsers(
         req.user._id,
@@ -366,7 +369,8 @@ const getVideoComments = asyncHandler(async (req, res) => {
 
     const video = await Video.findOne({
         _id: videoId,
-        isPublished: true
+        isPublished: true,
+        isDeleted: { $ne: true }
     });
 
     if (!video) {
@@ -404,8 +408,9 @@ const getVideoComments = asyncHandler(async (req, res) => {
 
         commentMap.set(id, {
             ...comment,
+            ...(comment.isDeleted ? { owner: null, content: "[deleted]", likes: [] } : {}),
             replies: [],
-            likeCount: Array.isArray(comment.likes)
+            likeCount: !comment.isDeleted && Array.isArray(comment.likes)
                 ? comment.likes.length
                 : 0
         });
@@ -487,6 +492,10 @@ const getCommentById = asyncHandler(async (req, res) => {
         );
     }
 
+    if (comment.isDeleted) throw new ApiError(404, "Comment not found");
+
+    await requireAccessibleVideo(comment.video, req.user._id);
+
     const blocked = await isBlockedBetweenUsers(
         req.user._id,
         comment.owner._id
@@ -501,7 +510,8 @@ const getCommentById = asyncHandler(async (req, res) => {
 
     const video = await Video.findOne({
         _id: comment.video,
-        isPublished: true
+        isPublished: true,
+        isDeleted: { $ne: true }
     });
 
     if (!video) {
@@ -555,6 +565,8 @@ const updateComment = asyncHandler(async (req, res) => {
         );
     }
 
+    if (comment.isDeleted) throw new ApiError(404, "Comment not found");
+
     if (
         comment.owner.toString() !==
         req.user._id.toString()
@@ -577,16 +589,16 @@ const updateComment = asyncHandler(async (req, res) => {
         );
     }
 
-    comment.content = content.trim();
-
-    await comment.save();
+    const updated = await Comment.findOneAndUpdate({ _id: commentId, owner: req.user._id, isDeleted: { $ne: true } },
+        { $set: { content: content.trim() } }, { returnDocument: "after", runValidators: true });
+    if (!updated) throw new ApiError(404, "Comment not found");
 
     return res
         .status(200)
         .json(
             new ApiResponse(
                 200,
-                comment,
+                updated,
                 "Comment updated successfully"
             )
         );
@@ -604,84 +616,23 @@ const deleteComment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid comment ID");
     }
 
-    // Find the comment that needs to be deleted
-    const comment = await Comment.findById(commentId);
-
-    if (!comment) {
-        throw new ApiError(404, "Comment not found");
-    }
-
-    // Only the comment owner can delete the comment.
-    // Their deletion will also remove all nested descendants.
-    if (!comment.owner.equals(req.user._id)) {
-        throw new ApiError(
-            403,
-            "You are not allowed to delete this comment"
-        );
-    }
-
-    // Collect the comment and all descendants recursively.
-    const idsToDelete = [comment._id];
-    const visitedIds = new Set([
-        comment._id.toString()
-    ]);
-
-    // Start with the selected comment as the parent.
-    let parentIds = [comment._id];
-
-    while (parentIds.length > 0) {
-        // Find direct replies to the current parent level.
-        const children = await Comment.find({
-            video: comment.video,
-            parentComment: {
-                $in: parentIds
-            }
-        })
-            .select("_id")
-            .lean();
-
-        const nextParentIds = [];
-
-        for (const child of children) {
-            const childId = child._id.toString();
-
-            // Defensive check to prevent duplicate processing.
-            if (visitedIds.has(childId)) {
-                continue;
-            }
-
-            visitedIds.add(childId);
-            idsToDelete.push(child._id);
-            nextParentIds.push(child._id);
-        }
-
-        // Process the next nesting level.
-        parentIds = nextParentIds;
-    }
-
-    // Delete the selected comment and all its descendants.
-    const deleteResult = await Comment.deleteMany({
-        _id: {
-            $in: idsToDelete
-        },
-        video: comment.video
-    });
-
-    if (deleteResult.deletedCount !== idsToDelete.length) {
-        throw new ApiError(
-            500,
-            "Some comments or replies could not be deleted"
-        );
-    }
+    // Retain the ObjectId as a thread placeholder, so concurrent and existing
+    // replies belonging to other users are never deleted with this comment.
+    const deleted = await Comment.findOneAndUpdate(
+        { _id: commentId, owner: req.user._id, isDeleted: { $ne: true } },
+        { $set: { content: "[deleted]", isDeleted: true, deletedAt: new Date(), likes: [] } },
+        { returnDocument: "after" }
+    );
+    if (!deleted) throw new ApiError(404, "Comment not found or not owned by you");
 
     return res.status(200).json(
         new ApiResponse(
             200,
             {
                 deletedCommentId: commentId,
-                deletedCount: deleteResult.deletedCount
+                deletedCount: 1
             },
-            "Comment and all nested replies deleted successfully"
+            "Comment deleted successfully"
         )
     );
 });

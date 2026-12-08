@@ -5,6 +5,7 @@ import mongoose from "mongoose";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { openTestDatabase, closeTestDatabase } from "./testDatabase.js";
 
 const available = Boolean(process.env.TEST_MONGODB_URI);
@@ -62,7 +63,7 @@ dbtest("profile image validation, failed uploads, rollback and concurrent replac
         return { public_id: options.public_id, resource_type: "image", type: "upload", secure_url: `https://synthetic.invalid/${options.public_id}` }; };
     User.prototype.save = async function (...args) { if (failSave) throw new Error("synthetic database failure"); return oldSave.apply(this, args); };
     const user = await seedUser({ isActive: true, deletionRequestedAt: null, anonymizedAt: null });
-    const token = jwt.sign({ _id: String(user) }, process.env.ACCESS_TOKEN_SECRET);
+    const token = jwt.sign({ _id: String(user), purpose: "access" }, process.env.ACCESS_TOKEN_SECRET, { jwtid: `test-${user}`, expiresIn: "5m" });
     const png = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=2x2", "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
     const server = app.listen(0, "127.0.0.1");
     await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
@@ -104,9 +105,18 @@ dbtest("video publish compresses locally and tracks uploads and failure rollback
     const { default: jwt } = await import("jsonwebtoken"); const { default: app } = await import("../../src/app.js");
     const { v2: cloudinary } = await import("cloudinary"); const { Video } = await import("../../src/models/video.model.js");
     const oldUpload = cloudinary.uploader.upload, oldName = cloudinary.config().cloud_name, originalCreate = Video.create;
-    const fixture = path.resolve("public/temp", `test-video-${crypto.randomUUID()}.mp4`);
+    const fixture = path.resolve(os.tmpdir(), `test-video-${crypto.randomUUID()}.mp4`);
+    const initialDirs = new Set(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("video-upload-")));
+    const assertNoTemporaryUploads = async () => {
+        for (let i = 0; i < 30; i++) {
+            const remaining = fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("video-upload-") && !initialDirs.has(name));
+            if (!remaining.length) return;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        assert.deepEqual(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("video-upload-") && !initialDirs.has(name)), []);
+    };
     const user = await seedUser({ isActive: true, deletionRequestedAt: null, anonymizedAt: null });
-    const token = jwt.sign({ _id: String(user) }, process.env.ACCESS_TOKEN_SECRET);
+    const token = jwt.sign({ _id: String(user), purpose: "access" }, process.env.ACCESS_TOKEN_SECRET, { jwtid: `test-${user}`, expiresIn: "5m" });
     cloudinary.config({ cloud_name: "isolated-test.invalid" });
     let calls = 0, failUpload = false;
     cloudinary.uploader.upload = async (file, opts) => { calls++; if (failUpload && calls % 2 === 0) throw new Error("synthetic upload failure");
@@ -117,21 +127,28 @@ dbtest("video publish compresses locally and tracks uploads and failure rollback
     try {
         execFileSync("ffmpeg", ["-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=32x32:r=1", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", fixture], { stdio: "pipe" });
         const validVideo = fs.readFileSync(fixture);
+        const validThumbnail = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=2x2", "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
         const makeForm = (video) => { const form = new FormData(); form.set("title", "Test video"); form.set("description", "Test description");
             form.set("videoFile", new Blob([video], { type: "video/mp4" }), "test.mp4");
-            form.set("thumbnail", new Blob(["test image"], { type: "image/png" }), "test.png"); return form; };
+            form.set("thumbnail", new Blob([validThumbnail], { type: "image/png" }), "test.png"); return form; };
         const endpoint = `http://127.0.0.1:${server.address().port}/api/v1/videos/publish`;
         const request = (video) => fetch(endpoint, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: makeForm(video) });
-        const success = await request(validVideo); assert.equal(success.status, 201);
+        const invalidForm = makeForm(validVideo); invalidForm.set("title", "");
+        assert.equal((await fetch(endpoint, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: invalidForm })).status, 400);
+        await assertNoTemporaryUploads();
+        const success = await request(validVideo); assert.equal(success.status, 201); await assertNoTemporaryUploads();
         const videoId = new mongoose.Types.ObjectId((await success.json()).data._id); const db = mongoose.connection.db;
         assert.equal(await db.collection("mediauploadintents").countDocuments({ sourceId: videoId, status: "referenced" }), 2);
         assert.equal(await db.collection("cloudinaryassetreferences").countDocuments({ sourceId: videoId }), 2);
-        const beforeBad = calls; const bad = await request(Buffer.from("not a video")); assert.equal(bad.status, 500); assert.equal(calls, beforeBad);
+        const beforeBad = calls; const bad = await request(Buffer.from("not a video")); assert.equal(bad.status, 400); assert.equal(calls, beforeBad); await assertNoTemporaryUploads();
+        const invalidThumbnail = makeForm(validVideo); invalidThumbnail.set("thumbnail", new Blob(["invalid"], { type: "image/png" }), "test.png");
+        assert.equal((await fetch(endpoint, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: invalidThumbnail })).status, 400);
+        assert.equal(calls, beforeBad); await assertNoTemporaryUploads();
         calls = 0; failUpload = true; const failure = await request(validVideo); assert.equal(failure.status, 500);
-        assert.ok(await db.collection("mediauploadintents").countDocuments({ user, status: "uncertain" }));
+        assert.ok(await db.collection("mediauploadintents").countDocuments({ user, status: "uncertain" })); await assertNoTemporaryUploads();
         calls = 0; failUpload = false; Video.create = async () => { throw new Error("injected video transaction failure"); };
         try { assert.equal((await request(validVideo)).status, 500); } finally { Video.create = originalCreate; }
-        assert.equal(await db.collection("videos").countDocuments({ owner: user }), 1);
+        await assertNoTemporaryUploads(); assert.equal(await db.collection("videos").countDocuments({ owner: user }), 1);
         assert.ok((await db.collection("mediauploadintents").countDocuments({ user, status: "uploaded" })) >= 2);
     } finally { Video.create = originalCreate; cloudinary.uploader.upload = oldUpload; cloudinary.config({ cloud_name: oldName });
         if (fs.existsSync(fixture)) fs.unlinkSync(fixture);
@@ -235,7 +252,7 @@ dbtest("profile avatar and cover endpoints register mocked uploads and reject an
     cloudinary.config({ cloud_name: "isolated-test.invalid" });
     cloudinary.uploader.upload = async (_path, options) => ({ public_id: options.public_id, resource_type: "image", type: "upload", secure_url: `https://synthetic.invalid/${options.public_id}` });
     const userId = await seedUser({ isActive: true, deletionRequestedAt: null, anonymizedAt: null });
-    const token = jwt.sign({ _id: String(userId) }, process.env.ACCESS_TOKEN_SECRET);
+    const token = jwt.sign({ _id: String(userId), purpose: "access" }, process.env.ACCESS_TOKEN_SECRET, { jwtid: `test-${userId}`, expiresIn: "5m" });
     const server = app.listen(0, "127.0.0.1");
     await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
     try {
@@ -287,7 +304,7 @@ dbtest("profile avatar and cover endpoints register mocked uploads and reject an
         const deniedAdmin = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/admin/videos/${videoId}`, { method: "DELETE", headers });
         assert.equal(deniedAdmin.status, 403);
         const adminId = await seedUser({ role: "admin", isActive: true, deletionRequestedAt: null, anonymizedAt: null });
-        const adminToken = jwt.sign({ _id: String(adminId) }, process.env.ACCESS_TOKEN_SECRET);
+        const adminToken = jwt.sign({ _id: String(adminId), purpose: "access" }, process.env.ACCESS_TOKEN_SECRET, { jwtid: `test-${adminId}`, expiresIn: "5m" });
         const adminDelete = await fetch(`http://127.0.0.1:${server.address().port}/api/v1/admin/videos/${videoId}`, { method: "DELETE", headers: { authorization: `Bearer ${adminToken}` } });
         assert.equal(adminDelete.status, 200);
         assert.equal((await db.collection("videos").findOne({ _id: videoId })).isDeleted, true);
@@ -402,8 +419,12 @@ dbtest("deletion request revokes API access and status requires its scoped cooki
     process.env.ACCESS_TOKEN_SECRET = "isolated-integration-only-secret";
     const { default: jwt } = await import("jsonwebtoken");
     const { default: app } = await import("../../src/app.js");
+    // Earlier OTP endpoint cases share this process and loopback address.
+    // Reset only the test client's limiter bucket to isolate this test.
+    const { otpLimiter } = await import("../../src/middlewares/otpLimiter.middleware.js");
+    await otpLimiter.resetKey("127.0.0.1");
     const userId = await seedUser({ isActive: true, deletionRequestedAt: null, anonymizedAt: null });
-    const token = jwt.sign({ _id: String(userId) }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: "5m" });
+    const token = jwt.sign({ _id: String(userId), purpose: "access" }, process.env.ACCESS_TOKEN_SECRET, { jwtid: `test-${userId}`, expiresIn: "5m" });
     const server = app.listen(0, "127.0.0.1");
     await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
     try {

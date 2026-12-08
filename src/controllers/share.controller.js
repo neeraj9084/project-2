@@ -2,7 +2,6 @@ import mongoose from "mongoose";
 
 import { Share } from "../models/share.model.js";
 import { Video } from "../models/video.model.js";
-import { Notification } from "../models/notification.model.js";
 
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
@@ -14,6 +13,8 @@ import { ConversationMember } from "../models/conversationMember.model.js";
 import { verifiedAttachment } from "../services/messageAttachmentRegistry.service.js";
 import { registerAssetReference } from "../services/cloudinaryAssetReference.service.js";
 import { createThumbnailNotifications } from "../services/notificationThumbnailRegistry.service.js";
+import { BlockedUser } from "../models/blockedUser.model.js";
+import { requireAccessibleVideo } from "../services/videoAccess.service.js";
 
 //====================== shareVideo ========================//
 
@@ -323,6 +324,18 @@ const shareVideoToChat = asyncHandler(async (req, res) => {
     const session = await mongoose.startSession();
     try {
         await session.withTransaction(async () => {
+            const destination = await Conversation.findOne({ _id: conversationId, isActive: true }).session(session).lean();
+            if (!destination) throw new ApiError(404, "Conversation not found");
+            if (destination.type === "direct") {
+                if (!destination.participants.some((participant) => String(participant) === String(req.user._id))) throw new ApiError(403, "Conversation unavailable");
+                const other = destination.participants.find((participant) => String(participant) !== String(req.user._id));
+                if (other && await BlockedUser.exists({ $or: [{ blocker: req.user._id, blockedUser: other }, { blocker: other, blockedUser: req.user._id }] }).session(session)) throw new ApiError(403, "Conversation unavailable");
+            } else if (destination.type === "group") {
+                if (!await ConversationMember.exists({ conversation: conversationId, user: req.user._id, isActive: true }).session(session)) throw new ApiError(403, "Active group membership required");
+            } else throw new ApiError(403, "Conversation unavailable");
+            const fenced = await Conversation.updateOne({ _id: conversationId, isActive: true }, { $inc: { membershipVersion: 1 } }, { session });
+            if (!fenced.matchedCount) throw new ApiError(404, "Conversation not found");
+            await requireAccessibleVideo(videoId, req.user._id, { session });
             const current = await Video.findOne({ _id: videoId, isPublished: true, isDeleted: { $ne: true } })
                 .select("videoFile videoPublicId title +videoDeliveryType +mediaRegistry").session(session).lean();
             if (!current) throw new ApiError(404, "Video not found");

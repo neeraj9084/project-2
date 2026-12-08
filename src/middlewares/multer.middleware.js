@@ -14,7 +14,7 @@ const storage = multer.diskStorage({
     }
 });
 
-const fileFilter = (req, file, cb) => {
+export const fileFilter = (req, file, cb) => {
 
     if (
         file.fieldname === "videoFile" ||

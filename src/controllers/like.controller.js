@@ -8,6 +8,7 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { isBlockedBetweenUsers } from "../utils/isBlockedBetweenUsers.js";
+import { blockedVideoOwners } from "../services/videoAccess.service.js";
 
 
 // ================== likeVideo ======================== //
@@ -22,7 +23,8 @@ const likeVideo = asyncHandler(async (req, res) => {
 
     const video = await Video.findOne({
         _id: videoId,
-        isPublished: true
+        isPublished: true,
+        isDeleted: { $ne: true }
     });
 
     if (!video) {
@@ -110,7 +112,8 @@ const unlikeVideo = asyncHandler(async (req, res) => {
 
     const video = await Video.findOne({
         _id: videoId,
-        isPublished: true
+        isPublished: true,
+        isDeleted: { $ne: true }
     });
 
     if (!video) {
@@ -165,7 +168,8 @@ const getVideoLikeCount = asyncHandler(async (req, res) => {
 
     const video = await Video.findOne({
         _id: videoId,
-        isPublished: true
+        isPublished: true,
+        isDeleted: { $ne: true }
     }).select("owner");
 
     if (!video) {
@@ -203,12 +207,13 @@ const getVideoLikeCount = asyncHandler(async (req, res) => {
 // ================= getMyLikedVideos ================== //
 
 const getMyLikedVideos = asyncHandler(async (req, res) => {
+    const excludedOwners = await blockedVideoOwners(req.user._id);
     const likes = await Like.find({
         likedBy: req.user._id
     })
         .populate({
             path: "video",
-            match: { isPublished: true },
+            match: { isPublished: true, isDeleted: { $ne: true }, owner: { $nin: excludedOwners } },
             select:
                 "title description thumbnail owner views isPublished createdAt",
             populate: {

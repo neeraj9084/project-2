@@ -26,7 +26,7 @@ router.get(
 );
 
 // Get single comment
-router.get("/:commentId", getCommentById);
+router.get("/:commentId", verifyJWT, getCommentById);
 
 // Update comment
 router.patch("/:commentId", verifyJWT, updateComment);

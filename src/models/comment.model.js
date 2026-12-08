@@ -46,6 +46,9 @@ const commentSchema = new mongoose.Schema(
             index: true
         },
 
+        isDeleted: { type: Boolean, default: false },
+        deletedAt: { type: Date, default: null },
+
 
         // ================= Comment Likes ================= //
 
