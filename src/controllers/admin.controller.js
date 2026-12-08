@@ -5,7 +5,6 @@ import { Video } from "../models/video.model.js";
 import { Like } from "../models/like.model.js";
 import { Comment } from "../models/comment.model.js";
 import { Share } from "../models/share.model.js";
-import { WatchHistory } from "../models/watchHistory.model.js";
 import { Report } from "../models/report.model.js";
 import { CopyrightClaim } from "../models/copyrightClaim.model.js";
 import { ApiError } from "../utils/ApiError.js";
@@ -17,7 +16,6 @@ import { Subscribe } from "../models/subscribe.model.js";
 import { AuditLog } from "../models/auditLog.model.js";
 import { tombstoneVideo } from "../services/tombstoneVideo.service.js";
 import { createThumbnailNotifications } from "../services/notificationThumbnailRegistry.service.js";
-import { AssetModerationHold } from "../models/assetModerationHold.model.js";
 
 
 //====================== getAdminOverview ==========================//

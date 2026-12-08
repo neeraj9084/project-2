@@ -15,7 +15,8 @@
     "start": "node src/index.js",
     "test": "node --test",
     "test:integration": "node --test --test-concurrency=1 tests/integration/*.test.js",
-    "lint": "eslint ."
+    "lint": "npm run lint:backend",
+    "lint:backend": "eslint src scripts tests"
   },
   "devDependencies": {
     "eslint": "^9.0.0",
