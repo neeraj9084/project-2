@@ -954,6 +954,10 @@ const searchMessages = asyncHandler(async (req, res) => {
         );
     }
 
+    if (searchQuery.length > 100) {
+        throw new ApiError(400, "Search query cannot exceed 100 characters");
+    }
+
     const conversation = await Conversation.findOne({
         _id: conversationId,
         isActive: true
@@ -1033,24 +1037,20 @@ if (otherParticipant) {
         );
     }
 
-    const currentPage = Math.max(
-        parseInt(page) || 1,
-        1
-    );
+    const currentPage = Number(page);
+    const currentLimit = Number(limit);
+    if (!Number.isSafeInteger(currentPage) || currentPage < 1 || currentPage > 10000 ||
+        !Number.isSafeInteger(currentLimit) || currentLimit < 1 || currentLimit > 50) {
+        throw new ApiError(400, "Invalid pagination");
+    }
 
-    const currentLimit = Math.min(
-        Math.max(parseInt(limit) || 20, 1),
-        50
-    );
-
-    const skip =
-        (currentPage - 1) * currentLimit;
+    const skip = (currentPage - 1) * currentLimit;
 
     const searchFilter = {
         conversation: conversationId,
         isDeleted: false,
         content: {
-            $regex: searchQuery,
+            $regex: searchQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
             $options: "i"
         }
     };
